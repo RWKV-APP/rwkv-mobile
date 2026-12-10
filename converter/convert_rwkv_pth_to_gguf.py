@@ -8,6 +8,7 @@ import logging
 import argparse
 import os
 import sys
+import zipfile
 from enum import IntEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator,Sequence, TypeVar
@@ -24,6 +25,42 @@ if 'NO_LOCAL_GGUF' not in os.environ:
 import gguf
 
 logger = logging.getLogger("hf-to-gguf")
+
+
+def quantize_tensor(tensor: Tensor, qtype: gguf.GGMLQuantizationType, chunk_rows: int = 0,
+                    native_quantizer: Callable | None = None) -> np.ndarray:
+    if chunk_rows < 0:
+        raise ValueError("chunk_rows must be nonnegative")
+    if chunk_rows and qtype == gguf.GGMLQuantizationType.BF16 and tensor.dtype == torch.bfloat16:
+        return tensor.contiguous().view(torch.uint8).numpy()
+    if (chunk_rows or native_quantizer is not None) and qtype == gguf.GGMLQuantizationType.Q8_0 and tensor.ndim == 2 and tensor.shape[1] % 32 == 0:
+        out = np.empty(gguf.quant_shape_to_byte_shape(tuple(tensor.shape), qtype), dtype=np.uint8)
+        for start in range(0, len(tensor), chunk_rows or len(tensor)):
+            stop = min(start + (chunk_rows or len(tensor)), len(tensor))
+            data = np.ascontiguousarray(tensor[start:stop].to(torch.float32).numpy())
+            if native_quantizer is not None:
+                dst = out[start:stop]
+                size = native_quantizer(int(qtype), data.ctypes.data, dst.ctypes.data, 0, len(data), data.shape[1], None)
+                if size != dst.nbytes:
+                    raise RuntimeError("Native Q8_0 quantizer returned an unexpected byte count")
+            else:
+                blocks = data.reshape(-1, 32)
+                d = np.abs(blocks).max(axis=1, keepdims=True) / 127
+                inverse = np.zeros_like(d)
+                np.divide(1, d, out=inverse, where=d != 0)
+                scaled = blocks * inverse
+                np.abs(scaled, out=scaled)
+                rounded = np.floor(scaled)
+                scaled -= rounded
+                rounded += scaled >= np.float32(0.5)
+                # Restore signs from the unchanged input without a masked write.
+                np.copysign(rounded, blocks, out=rounded)
+                packed = np.concatenate([d.astype(np.float16).view(np.uint8), rounded.astype(np.int8).view(np.uint8)], axis=1)
+                out[start:stop] = packed.reshape(stop - start, -1)
+        return out
+    if tensor.dtype not in (torch.float16, torch.float32):
+        tensor = tensor.to(torch.float32)
+    return gguf.quants.quantize(tensor.numpy(), qtype)
 
 
 ###### MODEL DEFINITIONS ######
@@ -69,7 +106,8 @@ class Model:
                  use_temp_file: bool = False, eager: bool = False,
                  metadata_override: Path | None = None, model_name: str | None = None,
                  split_max_tensors: int = 0, split_max_size: int = 0, dry_run: bool = False,
-                 small_first_shard: bool = False, hparams: dict[str, Any] | None = None):
+                 small_first_shard: bool = False, hparams: dict[str, Any] | None = None,
+                 chunk_rows: int = 0, native_quantizer: Callable | None = None):
         if type(self) is Model:
             raise TypeError(f"{type(self).__name__!r} should not be directly instantiated")
 
@@ -81,6 +119,8 @@ class Model:
         self.endianess = gguf.GGUFEndian.BIG if is_big_endian else gguf.GGUFEndian.LITTLE
         self.use_temp_file = use_temp_file
         self.lazy = not eager
+        self.chunk_rows = chunk_rows
+        self.native_quantizer = native_quantizer
         self.hparams = {} if hparams is None else hparams
         self.block_count = self.find_hparam(["n_layers", "num_hidden_layers", "n_layer", "num_layers"])
         self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
@@ -178,7 +218,7 @@ class Model:
             old_dtype = data_torch.dtype
 
             # convert any unsupported data types to float32
-            if data_torch.dtype not in (torch.float16, torch.float32):
+            if not self.chunk_rows and data_torch.dtype not in (torch.float16, torch.float32):
                 data_torch = data_torch.to(torch.float32)
 
             # use the first number-like part of the tensor name as the block id
@@ -189,15 +229,7 @@ class Model:
                     break
 
             for new_name, data_torch in (self.modify_tensors(data_torch, name, bid)):
-                # TODO: why do we squeeze here?
-                # data = data_torch.squeeze().numpy()
-                data = data_torch.numpy()
-
-                # if data ends up empty, it means data_torch was a scalar tensor -> restore
-                if len(data.shape) == 0:
-                    data = data_torch.numpy()
-
-                n_dims = len(data.shape)
+                n_dims = data_torch.ndim
                 data_qtype: gguf.GGMLQuantizationType | bool = self.tensor_force_quant(name, new_name, bid, n_dims)
 
                 # Most of the codebase that takes in 1D tensors or norms only handles F32 tensors
@@ -254,11 +286,11 @@ class Model:
                         raise ValueError(f"Unknown file type: {self.ftype.name}")
 
                 try:
-                    data = gguf.quants.quantize(data, data_qtype)
+                    data = quantize_tensor(data_torch, data_qtype, self.chunk_rows, self.native_quantizer)
                 except gguf.QuantError as e:
                     logger.warning("%s, %s", e, "falling back to F16")
                     data_qtype = gguf.GGMLQuantizationType.F16
-                    data = gguf.quants.quantize(data, data_qtype)
+                    data = quantize_tensor(data_torch, data_qtype, self.chunk_rows, self.native_quantizer)
 
                 shape = gguf.quant_shape_from_byte_shape(data.shape, data_qtype) if data.dtype == np.uint8 else data.shape
 
@@ -323,6 +355,10 @@ class Model:
         self.gguf_writer.add_quantization_version(gguf.GGML_QUANT_VERSION)
 
     def write(self):
+        if self.ftype == gguf.LlamaFileType.MOSTLY_Q4_0:
+            from rwkv7_q4 import write_q4
+            write_q4(self)
+            return
         self.prepare_tensors()
         self.prepare_metadata(vocab_only=False)
         self.gguf_writer.write_header_to_file(path=self.fname_out)
@@ -691,10 +727,18 @@ def parse_args() -> argparse.Namespace:
         "--outfile", type=Path,
         help="path to write to; default: based on input. {ftype} will be replaced by the outtype.",
     )
-    parser.add_argument(
-        "--outtype", type=str, choices=["f32", "f16", "bf16", "q8_0", "tq1_0", "tq2_0", "auto"], default="f16",
-        help="output format - use f32 for float32, f16 for float16, bf16 for bfloat16, q8_0 for Q8_0, tq1_0 or tq2_0 for ternary, and auto for the highest-fidelity 16-bit float type depending on the first loaded tensor type",
+    output_group = parser.add_mutually_exclusive_group()
+    output_group.add_argument(
+        "--outtype", type=str, choices=["f32", "f16", "bf16", "q4_0", "q8_0", "tq1_0", "tq2_0", "auto"], default=None,
+        help="output format; q4_0 selects streaming RWKV7 Q4_0 with adaptive embedding protection",
     )
+    output_group.add_argument(
+        "--outtypes", nargs="+", choices=["f32", "f16", "bf16", "q4_0", "q8_0", "tq1_0", "tq2_0"],
+        help="export multiple RWKV7 formats from one checkpoint load; use {ftype} in --outfile",
+    )
+    parser.add_argument("--mmap", action="store_true", help="memory-map a zip-format PTH checkpoint")
+    parser.add_argument("--chunk-rows", type=int, default=0, help="RWKV7 rows per work buffer; q4_0 uses 256 by default")
+    parser.add_argument("--native-quant-library", type=Path, help="optional compatible ggml-base library for CPU Q4_0 and Q8_0")
     parser.add_argument(
         "--bigendian", action="store_true",
         help="model is executed on big endian machine",
@@ -745,6 +789,15 @@ def parse_args() -> argparse.Namespace:
     )
 
     args = parser.parse_args()
+    if args.chunk_rows < 0:
+        parser.error("--chunk-rows must be nonnegative")
+    if args.outtypes and len(set(args.outtypes)) != len(args.outtypes):
+        parser.error("--outtypes must not contain duplicates")
+    if args.outtypes and len(args.outtypes) > 1:
+        if args.vocab_only:
+            parser.error("--outtypes cannot be combined with --vocab-only")
+        if args.outfile and not args.outfile.is_dir() and "{ftype}" not in args.outfile.name:
+            parser.error("multiple formats require an output directory or {ftype} in --outfile")
     if args.model is None:
         parser.error("the following arguments are required: model")
     return args
@@ -777,11 +830,13 @@ def main() -> None:
         logging.basicConfig(level=logging.INFO)
 
     model_path = args.model
+    outtypes = args.outtypes or [args.outtype or "f16"]
 
     ftype_map: dict[str, gguf.LlamaFileType] = {
         "f32": gguf.LlamaFileType.ALL_F32,
         "f16": gguf.LlamaFileType.MOSTLY_F16,
         "bf16": gguf.LlamaFileType.MOSTLY_BF16,
+        "q4_0": gguf.LlamaFileType.MOSTLY_Q4_0,
         "q8_0": gguf.LlamaFileType.MOSTLY_Q8_0,
         "tq1_0": gguf.LlamaFileType.MOSTLY_TQ1_0,
         "tq2_0": gguf.LlamaFileType.MOSTLY_TQ2_0,
@@ -797,11 +852,35 @@ def main() -> None:
         fname_out = args.outfile
     else:
         fname_out = Path(str(model_path).replace(".pth", ".gguf"))
+        if len(outtypes) > 1:
+            fname_out = model_path.with_name(model_path.stem + "-{ftype}.gguf")
+
+    native_quantizer = None
+    if args.native_quant_library:
+        import ctypes
+        native = ctypes.CDLL(str(args.native_quant_library.resolve()))
+        native.ggml_blck_size.argtypes = [ctypes.c_int]
+        native.ggml_blck_size.restype = ctypes.c_int64
+        native.ggml_type_size.argtypes = [ctypes.c_int]
+        native.ggml_type_size.restype = ctypes.c_size_t
+        if native.ggml_blck_size(int(gguf.GGMLQuantizationType.Q8_0)) != 32 or native.ggml_type_size(int(gguf.GGMLQuantizationType.Q8_0)) != 34:
+            raise ValueError("Native library has an incompatible Q8_0 layout")
+        if "q4_0" in outtypes and (native.ggml_blck_size(int(gguf.GGMLQuantizationType.Q4_0)),
+                                   native.ggml_type_size(int(gguf.GGMLQuantizationType.Q4_0))) != (32, 18):
+            raise ValueError("Native library has an incompatible Q4_0 layout")
+        native_quantizer = native.ggml_quantize_chunk
+        native_quantizer.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+        native_quantizer.restype = ctypes.c_size_t
 
     logger.info(f"Loading model: {model_path.name}")
 
-    state_dict = torch.load(model_path, map_location="cpu")
+    use_mmap = args.mmap or ("q4_0" in outtypes and zipfile.is_zipfile(model_path))
+    state_dict = torch.load(model_path, map_location="cpu", **({"mmap": True} if use_mmap else {}))
     version, n_layer, n_head, n_embd, n_vocab = check_rwkv_info(state_dict)
+    if int(version) != 7 and "q4_0" in outtypes:
+        raise ValueError("Adaptive Q4_0 conversion requires RWKV7")
+    if int(version) != 7 and (args.chunk_rows or len(outtypes) > 1):
+        raise ValueError("Chunked and multi-format conversion currently require RWKV7")
     print(f"version: {version}, n_layer: {n_layer}, n_head: {n_head}, n_embd: {n_embd}, n_vocab: {n_vocab}")
 
     hparams = {
@@ -828,7 +907,6 @@ def main() -> None:
         assert False, f"Unsupported version: {version}"
 
     with torch.inference_mode():
-        output_type = ftype_map[args.outtype]
         model_architecture = hparams["architectures"][0]
 
         try:
@@ -837,24 +915,29 @@ def main() -> None:
             logger.error(f"Model {model_architecture} is not supported")
             sys.exit(1)
 
-        model_instance = model_class(model_path=model_path, state_dict=state_dict, vocab_path=args.vocab, ftype=output_type, fname_out=fname_out,
+        for outtype in outtypes:
+            # RWKV7 keeps fused lerp inputs on the class; never carry them across formats.
+            model_class.lerp_weights = {}
+            model_instance = model_class(model_path=model_path, state_dict=state_dict, vocab_path=args.vocab, ftype=ftype_map[outtype], fname_out=fname_out,
                                      is_big_endian=args.bigendian, use_temp_file=args.use_temp_file,
                                      eager=args.no_lazy,
                                      hparams=hparams,
                                      metadata_override=args.metadata, model_name=args.model_name,
                                      split_max_tensors=args.split_max_tensors,
                                      split_max_size=split_str_to_n_bytes(args.split_max_size), dry_run=args.dry_run,
-                                     small_first_shard=args.no_tensor_first_split)
+                                     small_first_shard=args.no_tensor_first_split, chunk_rows=args.chunk_rows,
+                                     native_quantizer=native_quantizer)
 
-        if args.vocab_only:
-            logger.info("Exporting model vocab...")
-            model_instance.write_vocab()
-            logger.info(f"Model vocab successfully exported to {model_instance.fname_out}")
-        else:
-            logger.info("Exporting model...")
-            model_instance.write()
-            out_path = f"{model_instance.fname_out.parent}{os.sep}" if is_split else model_instance.fname_out
-            logger.info(f"Model successfully exported to {out_path}")
+            if args.vocab_only:
+                logger.info("Exporting model vocab...")
+                model_instance.write_vocab()
+                logger.info(f"Model vocab successfully exported to {model_instance.fname_out}")
+            else:
+                logger.info("Exporting model...")
+                model_instance.write()
+                out_path = f"{model_instance.fname_out.parent}{os.sep}" if is_split else model_instance.fname_out
+                logger.info(f"Model successfully exported to {out_path}")
+            del model_instance
 
 
 if __name__ == '__main__':
