@@ -29,6 +29,7 @@ private:
 
     std::unique_ptr<LLMEngine> engine;
     std::vector<int> token_history;
+    bool history_matches_engine = false;
     std::vector<float> logits_storage;
 };
 

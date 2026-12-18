@@ -27,6 +27,7 @@ public:
     int eval_with_embeddings(const float *embeddings, int n_tokens, Tensor1D & logits) override;
 
     bool is_available() override;
+    int prompt_block_size() const { return _prefill_seq_len > 1 ? _prefill_seq_len : 0; }
 
     int get_state(std::any &state) override;
     int set_state(std::any state) override;

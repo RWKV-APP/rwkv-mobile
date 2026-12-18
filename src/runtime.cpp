@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "prompt_tail.h"
 #include "backend.h"
 #include "logger.h"
 #include "tensor.h"
@@ -29,10 +30,14 @@
 
 #ifdef ENABLE_LLAMACPP
 #include "llama_cpp_backend.h"
+#ifdef RWKV_MOBILE_CPU_PAIR
+#include "speculative_decode.h"
+#endif
 #endif
 
 #ifdef ENABLE_QNN
 #include "qnn_backend.h"
+#include "backends/qnn/prompt_tail.h"
 #endif
 
 #ifdef ENABLE_MNN
@@ -1599,6 +1604,13 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
     auto node = model->backend->match_and_load_state(text_ids, tokens_to_prefill);
     LOGD("matched state cache for prefix (%zu tokens)\n", node->ids.size());
 
+#if defined(ENABLE_QNN) && defined(__ANDROID__)
+    const auto soc = _soc_detect.get_soc_partname();
+    auto* qnn = model->backend_name == "qnn" && soc && std::strcmp(soc, "SM8650") == 0
+                    ? static_cast<qnn_backend*>(model->backend.get()) : nullptr;
+    std::any before_eos_state;
+    Tensor1D before_eos_logits;
+#endif
     if (tokens_to_prefill.size() > 0) {
         reset_inference_speed_stats(model_id);
         _prefill_progress_start(model_id, tokens_to_prefill.size());
@@ -1624,6 +1636,53 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
             }
         }
 #endif
+
+#if defined(ENABLE_QNN) && defined(__ANDROID__)
+        // Keep the serial graph boundaries by default on SM8650: packing can alter rounding.
+        if (qnn && std::getenv("RWKV_EXPERIMENTAL_NPU_PROMPT_PACKING") &&
+            !std::getenv("RWKV_DISABLE_PROMPT_PACKING") && add_generation_prompt && !model->flower_template &&
+            model->response_role == "Assistant" && token_chunks.size() >= 2) {
+            const int width = qnn->prompt_block_size();
+            if (width > 1) {
+                std::string marker = model->response_role + ":";
+                if (enable_reasoning && !model->thinking_token.empty()) {
+                    if (model->space_after_roles) marker += " ";
+                    marker += model->thinking_token;
+                }
+                if (merge_qnn_prompt_tail(token_chunks, tokens_to_prefill, model->tokenizer->encode(marker),
+                                          width, checkpoint_interval)) {
+                    LOGD("QNN prefill combined prompt tail (block=%d)", width);
+                }
+            }
+        }
+#endif
+
+        if (add_generation_prompt && !model->flower_template && model->response_role == "Assistant" &&
+            token_chunks.size() >= 2 && !std::getenv("RWKV_DISABLE_PROMPT_PACKING")) {
+            int width = 0;
+#if defined(__ANDROID__) && defined(ENABLE_MTK_NP9)
+            if (model->backend_name == "mtk_np9") {
+                const auto soc = _soc_detect.get_soc_partname();
+                if (!soc || std::strcmp(soc, "6993") != 0 || std::getenv("RWKV_EXPERIMENTAL_NPU_PROMPT_PACKING"))
+                    width = static_cast<mtk_np9_backend*>(model->backend.get())->prompt_block_size();
+            }
+#endif
+#if (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))) && (defined(__x86_64__) || defined(_M_X64))
+            // Changing the GGUF prompt chunk boundaries can change greedy output
+            // even at identical quantization. Preserve the established split by default.
+            if (model->backend_name == "palm" ||
+                (model->backend_name == "llama.cpp" && gguf_fast_prefill())) width = 1;
+#endif
+            if (width > 0) {
+                std::string marker = model->response_role + ":";
+                if (enable_reasoning && !model->thinking_token.empty()) {
+                    if (model->space_after_roles) marker += " ";
+                    marker += model->thinking_token;
+                }
+                merge_prompt_tail(token_chunks, tokens_to_prefill, model->tokenizer->encode(marker),
+                                  width, checkpoint_interval);
+            }
+        }
 
         for (const auto& chunk : token_chunks) {
             if (chunk.is_image) {
@@ -1780,6 +1839,9 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
     } scope{model->paired_decode ? model->backend.get() : nullptr};
     if (scope.backend) hybrid_begin(scope.backend, text_ids);
 #endif
+#if defined(ENABLE_LLAMACPP) && defined(RWKV_MOBILE_CPU_PAIR)
+    SpeculativeDecode speculation(*model, text_ids, node);
+#endif
     int decoded_idx = 0;
     bool is_pseudo_thinking = enable_reasoning && has_prefilled_thinking_end(response_prefix);
     bool thinking_end_tag_found = is_pseudo_thinking;
@@ -1882,12 +1944,29 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
         }
         timing.mark(DecodeStepTiming::Sample);
         if (decoded_idx == 0) {
+#if defined(ENABLE_LLAMACPP) && defined(RWKV_MOBILE_CPU_PAIR)
+            if (int rc = speculation.cancel(logits)) { model->is_generating = false; return rc; }
+#endif
             if (device_pending) {
                 ret = discard_device();
                 if (ret) { model->is_generating = false; return ret; }
             }
             LOGD("sampled token 0, stopping generation; eval one more step with EOS for state cache\n");
             int eos_token_id = model->tokenizer->encode(model->eos_token)[0];
+#if defined(ENABLE_QNN) && defined(__ANDROID__)
+            // Chat warms the displayed answer without the synthetic EOS. Capture
+            // the last real decode state before advancing the recurrent model.
+            // Sampling modified the host logits, so read the raw tensor again.
+            if (qnn && add_generation_prompt && !model->flower_template &&
+                !response_ids_raw.empty() && response_ids_raw.back() != eos_token_id &&
+                node->ids == text_ids && eos_token_id == 261) {
+                Tensor1D raw;
+                if (qnn->post_graph_execute(raw) == RWKV_SUCCESS &&
+                    qnn->get_state(before_eos_state) == RWKV_SUCCESS) {
+                    before_eos_logits = raw.copy();
+                }
+            }
+#endif
             timing.eval_active = 1;
             timing.mark(DecodeStepTiming::Schedule);
             ret = eval_logits(model_id, eos_token_id, logits);
@@ -1923,6 +2002,9 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
 
         timing.mark(DecodeStepTiming::Schedule);
         if (eos_found || model->stop_signal) {
+#if defined(ENABLE_LLAMACPP) && defined(RWKV_MOBILE_CPU_PAIR)
+            if (int rc = speculation.cancel(logits)) { model->is_generating = false; return rc; }
+#endif
             if (device_pending) {
                 ret = discard_device();
                 if (ret) { model->is_generating = false; return ret; }
@@ -1939,6 +2021,12 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
             _record_speed_sample(*model, false, 1, std::max<int64_t>(1, elapsed));
             ++device_steps;
             ret = RWKV_SUCCESS;
+#if defined(ENABLE_LLAMACPP) && defined(RWKV_MOBILE_CPU_PAIR)
+        } else if (i > 0 && speculation.active()) {
+            ret = speculation.step(response_ids_raw, decoded_idx, max_length - i, logits);
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - deferred_started).count();
+            _record_speed_sample(*model, false, 1, std::max<int64_t>(1, elapsed));
+#endif
         } else {
             // Submit the first accepted token before delivering it; read its logits afterward.
             ret = i == 0 ? model->backend->eval_deferred(decoded_idx) : RWKV_ERROR_UNSUPPORTED;
@@ -1991,6 +2079,9 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
 
     if (response_ids_raw.size() > 0 && max_length > 0) {
         int ret;
+#if defined(ENABLE_QNN) && defined(__ANDROID__)
+        auto* prompt_node = node;
+#endif
         ret = model->backend->register_state_checkpoint(node, response_ids_raw, logits);
         if (ret) {
             model->is_generating = false;
@@ -1998,6 +2089,21 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
             return ret;
         }
         LOGD("registered state for text (%zu tokens)\n", node->ids.size());
+#if defined(ENABLE_QNN) && defined(__ANDROID__)
+        // Register the longer EOS path first so normal follow-ups retain the
+        // original checkpoint, including punctuation + newline replacements.
+        if (before_eos_state.has_value() && before_eos_logits.valid()) {
+            response_ids_raw.pop_back();
+            auto* answer = prompt_node;
+            const size_t previous = prompt_node->children.size();
+            if (qnn->register_state_checkpoint_with_state(
+                    answer, response_ids_raw, before_eos_logits, before_eos_state) == RWKV_SUCCESS &&
+                prompt_node->children.size() > previous) {
+                // An unused sibling expires at the very next cache cleanup.
+                answer->activation_count = 1;
+            }
+        }
+#endif
         {
             std::lock_guard<std::mutex> lock(model->response_buffer_mutex);
             flush_response_ids(*model);
@@ -4060,6 +4166,9 @@ double Runtime::get_avg_decode_speed(int model_id) {
         // only adopt the verified row. Averaging reciprocals would report
         // thousands of tok/s for that near-zero-cost lookup.
         speed = model->paired_decode
+#ifdef RWKV_MOBILE_CPU_PAIR
+            || (std::getenv("RWKV_SPEC_MODE") && model->backend_name == "llama.cpp")
+#endif
             ? _compute_weighted_average_speed_tokens_per_s(model->decode_samples_us)
             : _compute_trimmed_mean_speed_tokens_per_s(model->decode_samples_us, _speed_trim_ratio_total);
     }

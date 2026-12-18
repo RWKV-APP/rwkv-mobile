@@ -57,6 +57,10 @@ struct ModelInstance {
     std::string backend_name;
     bool paired_decode = false;
     std::string tokenizer_path;
+#ifdef RWKV_MOBILE_CPU_PAIR
+    std::shared_ptr<execution_provider> speculative_draft;
+    std::string speculative_path;
+#endif
     std::unique_ptr<execution_provider, std::function<void(execution_provider*)>> backend;
     std::unique_ptr<tokenizer_base, std::function<void(tokenizer_base*)>> tokenizer;
     std::unique_ptr<NucleusSampler> sampler;

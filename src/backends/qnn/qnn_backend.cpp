@@ -3318,16 +3318,11 @@ int qnn_backend::get_state(std::any &state) {
 }
 
 int qnn_backend::set_state(std::any state) {
-    return set_state_on_batch_slot(0, state);
+    return set_state_on_batch_slot(0, std::move(state));
 }
 
 int qnn_backend::free_state(std::any state) {
-    if (!state.has_value()) return RWKV_SUCCESS;
-    auto new_state = std::any_cast<std::vector<std::vector<uint8_t>>>(state);
-    for (auto &s : new_state) {
-        s.clear();
-    }
-    new_state.clear();
+    state.reset();
     return RWKV_SUCCESS;
 }
 
@@ -3342,6 +3337,7 @@ int qnn_backend::get_state_on_batch_slot(int slot, std::any &state) {
         return RWKV_ERROR_IO;
     }
     auto new_state = std::vector<std::vector<uint8_t>>();
+    new_state.reserve(3 * n_layers);
     for (int i = 0; i < 3 * n_layers; i++) {
         Qnn_Tensor_t *tensor = (Qnn_Tensor_t*)stateTensorsNameToTensorPointer["state" + std::to_string(i) + "_out"];
         uint8_t *buffer = (uint8_t*)qnnIOTensorUtils->getBuffer(tensor);
@@ -3352,9 +3348,9 @@ int qnn_backend::get_state_on_batch_slot(int slot, std::any &state) {
         size_t total_size = qnnIOTensorUtils->getBufferSize(tensor);
         size_t size_per_slot = total_size / max_supported_bsz;
         size_t offset = size_per_slot * slot;
-        new_state.push_back(std::vector<uint8_t>(buffer + offset, buffer + offset + size_per_slot));
+        new_state.emplace_back(buffer + offset, buffer + offset + size_per_slot);
     }
-    state = new_state;
+    state = std::move(new_state);
     return RWKV_SUCCESS;
 }
 
@@ -3369,7 +3365,7 @@ int qnn_backend::set_state_on_batch_slot(int slot, std::any state) {
     if (slot >= max_supported_bsz) {
         return RWKV_ERROR_IO;
     }
-    auto new_state = std::any_cast<std::vector<std::vector<uint8_t>>>(state);
+    const auto& new_state = std::any_cast<const std::vector<std::vector<uint8_t>>&>(state);
     for (int i = 0; i < 3 * n_layers; i++) {
         Qnn_Tensor_t *tensor = (Qnn_Tensor_t*)stateTensorsNameToTensorPointer["state" + std::to_string(i) + "_out"];
         void *buffer = qnnIOTensorUtils->getBuffer(tensor);

@@ -80,6 +80,9 @@ public:
     }
 
     int debug_dump_state();
+    int prompt_block_size() const {
+        return tokenInputTensorEmbdPrefill ? embdPrefillSequenceLength : prefillSequenceLength;
+    }
 
     int get_state_on_batch_slot(int slot, std::any &state) override;
     int set_state_on_batch_slot(int slot, std::any state) override;

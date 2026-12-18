@@ -11,6 +11,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <thread>
+#ifdef RWKV_LINUX_OMP_CPU_LOADER
+#include <future>
+#endif
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #include <pthread/qos.h>
@@ -170,6 +173,16 @@ int rwkvmobile_runtime_load_model_with_extra(rwkvmobile_runtime_t handle, const 
         return RWKV_ERROR_INVALID_PARAMETERS;
     }
     auto rt = static_cast<class Runtime *>(handle);
+#ifdef RWKV_LINUX_OMP_CPU_LOADER
+    // The C API generates on a different thread. Let the loading thread's
+    // OpenMP team exit before generation, as the async loader already does.
+    // Wait here so the synchronous API and borrowed arguments stay valid.
+    if (std::strcmp(backend_name, "llama.cpp") == 0) {
+        return std::async(std::launch::async | std::launch::deferred, [=] {
+            return rt->load_model(model_path, backend_name, tokenizer_path, extra);
+        }).get();
+    }
+#endif
     return rt->load_model(model_path, backend_name, tokenizer_path, extra);
 }
 

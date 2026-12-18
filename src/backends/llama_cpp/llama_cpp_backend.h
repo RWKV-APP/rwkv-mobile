@@ -1,7 +1,11 @@
+#ifdef RWKV_MOBILE_CPU_PAIR
+#include "row_capture.h"
+#endif
 #ifndef LLAMA_CPP_BACKEND_H
 #define LLAMA_CPP_BACKEND_H
 
 #include "backend.h"
+#include "cpu_thread_policy.h"
 #include "ggml-cpu.h"
 #include "llama.h"
 
@@ -16,7 +20,18 @@ public:
     int init(void * extra) override;
     int load_model(std::string model_path, void * extra = nullptr) override;
     int eval(int id, Tensor1D & logits) override;
+#ifdef RWKV_MOBILE_CPU_PAIR
+    explicit llama_cpp_backend(bool as_draft = false) : draft_only(as_draft) {}
+#endif
     int eval_deferred(int id) override;
+#ifdef RWKV_MOBILE_CPU_PAIR
+    bool can_capture() const { return cpu_capture; }
+    int verify_rows(const std::vector<int> & ids, std::vector<Tensor1D> & output);
+    int retain_prefix(int accepted,int width);
+    bool draft_prefix(bool restore,int steps=1);
+    bool can_verify_four() const;
+    int draft_forward(const int * tokens,int n, Tensor1D & scores);
+#endif
     int finish_deferred(Tensor1D & logits) override;
     int eval(std::vector<int> ids, Tensor1D & logits) override;
     int eval_batch(std::vector<std::vector<int>> ids, Tensor1D & logits) override;
@@ -59,9 +74,15 @@ private:
     int restore_replayable_state_on_slot(int slot, const replayable_state &state_data);
     int parse_runtime_state(std::any state, replayable_state &state_data);
 
+#ifdef RWKV_MOBILE_CPU_PAIR
+    const bool draft_only;
+    bool cpu_capture=false;
+    PrefixRows cache;
+#endif
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     ggml_threadpool_t threadpool = nullptr;
+    DecodeThreadChoice decode_choice;
 #if defined(__ANDROID__)
     std::vector<int> automatic_cpu_mask;
 #endif

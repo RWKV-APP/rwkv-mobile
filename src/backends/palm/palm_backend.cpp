@@ -1,4 +1,5 @@
 #include "palm_backend.h"
+#include "../desktop_cpu_budget.h"
 
 #include "engine/engine.h"
 #include "logger.h"
@@ -90,6 +91,8 @@ int palm_backend::load_model(std::string model_path, void*) {
     config.num_threads = 4;
 #elif defined(_WIN32)
     config.num_threads = windows_palm_default_threads(std::thread::hardware_concurrency());
+#elif defined(__linux__) && !defined(__OHOS__) && defined(__x86_64__)
+    config.num_threads = desktop_workers(desktop_cpu_budget(), config.num_threads, false);
 #endif
     if (const char *value = std::getenv("RWKV_PALM_THREADS")) {
         errno = 0;
@@ -121,6 +124,7 @@ int palm_backend::load_model(std::string model_path, void*) {
     version = 7;
     engine = std::move(next);
     token_history.clear();
+    history_matches_engine = true;
     logits_storage.clear();
     return RWKV_SUCCESS;
 }
@@ -142,6 +146,7 @@ int palm_backend::eval(int id, Tensor1D& logits) {
     const int ret = update_logits(hidden, 1, logits);
     engine->park_workers();
     if (ret == RWKV_SUCCESS) token_history.push_back(id);
+    else history_matches_engine = false;
     return ret;
 }
 
@@ -151,6 +156,7 @@ int palm_backend::eval(std::vector<int> ids, Tensor1D& logits) {
     const int ret = update_logits(hidden, static_cast<int>(ids.size()), logits);
     engine->park_workers();
     if (ret == RWKV_SUCCESS) token_history.insert(token_history.end(), ids.begin(), ids.end());
+    else history_matches_engine = false;
     return ret;
 }
 
@@ -164,11 +170,17 @@ int palm_backend::set_state(std::any state) {
     if (!state.has_value()) return zero_state();
     std::vector<int> restored;
     try {
-        restored = std::any_cast<std::vector<int>>(state);
+        restored = std::any_cast<std::vector<int>>(std::move(state));
     } catch (const std::bad_any_cast&) {
         return RWKV_ERROR_BACKEND | RWKV_ERROR_INVALID_PARAMETERS;
     }
 
+#if (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))) && (defined(__x86_64__) || defined(_M_X64))
+    // The completed turn is often still resident. An exact hit already
+    // has the required recurrent state. Never reuse a partial or failed run.
+    if (history_matches_engine && restored == token_history) return RWKV_SUCCESS;
+#endif
+    history_matches_engine = false;
     engine->reset();
     token_history.clear();
     if (!restored.empty()) {
@@ -176,8 +188,8 @@ int palm_backend::set_state(std::any state) {
         engine->park_workers();
         if (!hidden.data) return RWKV_ERROR_EVAL;
     }
-    // ponytail: replay is O(history); replace with native Palm state snapshots if cache restores become measurable.
     token_history = std::move(restored);
+    history_matches_engine = true;
     return RWKV_SUCCESS;
 }
 
@@ -190,12 +202,14 @@ int palm_backend::zero_state() {
     if (!engine) return RWKV_ERROR_BACKEND;
     engine->reset();
     token_history.clear();
+    history_matches_engine = true;
     return RWKV_SUCCESS;
 }
 
 int palm_backend::release_model() {
     engine.reset();
     token_history.clear();
+    history_matches_engine = false;
     logits_storage.clear();
     return RWKV_SUCCESS;
 }

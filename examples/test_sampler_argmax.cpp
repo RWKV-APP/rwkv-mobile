@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <numeric>
 
 using half_float::half;
@@ -13,6 +14,32 @@ using namespace rwkvmobile;
 int main() {
     NucleusSampler sampler;
     std::mt19937 random(42);
+    // Half takes the scalar top-k path. Integers in this range are exact
+    // in both types, including ties and repeated heap threshold changes.
+    for (int k : {2, 5, 128, 500}) {
+        for (int tail = 0; tail < 32; ++tail) {
+            const int size = k + 64 + tail;
+            std::vector<half> h(size);
+            std::vector<float> f(size + 1);
+            for (int i = 0; i < size; ++i) {
+                f[i + 1] = float(int(random() % 23) - 11);
+                h[i] = half(f[i + 1]);
+            }
+            std::vector<int> expected, actual;
+            std::vector<float> ph, pf;
+            const auto floats = Tensor1D::make(f.data() + 1, TensorDType::F32, size);
+            sampler.set_seed(123);
+            auto a = sampler.sample(Tensor1D::make(h.data(), TensorDType::F16, size),
+                                    size, 1.f, k, .5f, expected, ph);
+            sampler.set_seed(123);
+            auto b = sampler.sample(floats, size, 1.f, k, .5f, actual, pf);
+            if (a != b || expected != actual || ph != pf) return 1;
+            if (tail % 3 == 0) f[tail + 1] = std::numeric_limits<float>::quiet_NaN();
+            const auto first = f.begin() + 1;
+            if (sampler.sample(floats, size, 1.f, 1, 1.f) !=
+                std::max_element(first, f.end()) - first) return 2;
+        }
+    }
     auto check = [&](std::vector<half>& values, size_t offset, size_t size) {
         half* data = values.data() + offset;
         const int expected = size ? int(std::max_element(data, data + size) - data) : 0;
@@ -50,6 +77,25 @@ int main() {
         for (size_t i = 0; i < encodings.size(); ++i)
             std::memcpy(&values[i + 1], &encodings[i], sizeof(uint16_t));
         check(values, 1, encodings.size());
+    }
+
+    // Cross two 32-lane group boundaries with an unaligned input, equal
+    // maxima, a NaN-only group and a tail. A leading NaN always wins.
+    for (int size = 64; size <= 99; ++size) {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        std::vector<float> f(size + 1, -1.f);
+        std::fill(f.begin() + 1 + 32, f.begin() + 1 + 64, nan);
+        f[32] = 3.f;
+        if (size > 64) f[size] = 3.f;
+        for (int leading = 0; leading < 2; ++leading) {
+            if (leading) f[1] = nan;
+            const auto scores = Tensor1D::make(f.data() + 1, TensorDType::F32, size);
+            const int expected = leading ? 0 : 31;
+            if (sampler.sample(scores, size, 1.f, 128, 0.f) != expected) return 3;
+            std::vector<half> halves(f.begin(), f.end());
+            const auto half_scores = Tensor1D::make(halves.data() + 1, TensorDType::F16, size);
+            if (sampler.sample(half_scores, size, 1.f, 1, 1.f) != expected) return 4;
+        }
     }
 
     std::vector<half> batch(37 * 3, half(-1.f));

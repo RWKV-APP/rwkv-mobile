@@ -16,6 +16,51 @@
 namespace rwkvmobile {
 
 namespace {
+#if defined(__ANDROID__) && defined(__aarch64__)
+inline float32x4_t load_scores(const float* data) {
+    return vld1q_f32(data);
+}
+
+inline float32x4_t load_scores(const half_float::half* data) {
+    uint16x4_t bits;
+    std::memcpy(&bits, data, sizeof(bits));
+    return vcvt_f32_f16(vreinterpret_f16_u16(bits));
+}
+
+// One horizontal reduction per 32 scores. Inspect winning groups in order,
+// keeping the first maximum, including ties, signed zero and a leading NaN.
+template<class T>
+int greedy_index(const T* data, size_t size) {
+    size_t best = 0;
+    float threshold = static_cast<float>(data[0]);
+    size_t i = 0;
+    for (; i + 32 <= size; i += 32) {
+        const auto* p = data + i;
+        const auto a = vmaxnmq_f32(load_scores(p),      load_scores(p + 4));
+        const auto b = vmaxnmq_f32(load_scores(p + 8),  load_scores(p + 12));
+        const auto c = vmaxnmq_f32(load_scores(p + 16), load_scores(p + 20));
+        const auto d = vmaxnmq_f32(load_scores(p + 24), load_scores(p + 28));
+        const auto values = vmaxnmq_f32(vmaxnmq_f32(a, b), vmaxnmq_f32(c, d));
+        if (!(vmaxnmvq_f32(values) > threshold)) continue;
+        for (size_t j = i; j < i + 32; ++j) {
+            const float value = static_cast<float>(data[j]);
+            if (value > threshold) {
+                threshold = value;
+                best = j;
+            }
+        }
+    }
+    for (; i < size; ++i) {
+        const float value = static_cast<float>(data[i]);
+        if (value > threshold) {
+            threshold = value;
+            best = i;
+        }
+    }
+    return static_cast<int>(best);
+}
+#endif
+
 #ifdef ANDROID
 constexpr int kMaxSamplerThreads = 4;
 #else
@@ -118,7 +163,9 @@ int NucleusSampler::sample(const Tensor1D & logits, const size_t size, float tem
     if (top_k == 1 || std::fabs(top_p - 0.f) < 1e-4f) {
         if (logits.dtype == TensorDType::F16) {
             const auto* data = static_cast<const half_float::half*>(logits.data_ptr);
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__ANDROID__) && defined(__aarch64__)
+            return greedy_index(data, size);
+#elif defined(__aarch64__) || defined(_M_ARM64)
             float best = float(data[0]);
             size_t index = 0;
             size_t i = 1;
@@ -148,7 +195,23 @@ int NucleusSampler::sample(const Tensor1D & logits, const size_t size, float tem
             return std::max_element(data, data + size) - data;
 #endif
         } else if (logits.dtype == TensorDType::F32) {
-            return std::max_element(static_cast<const float*>(logits.data_ptr), static_cast<const float*>(logits.data_ptr) + size) - static_cast<const float*>(logits.data_ptr);
+            const auto* data = static_cast<const float*>(logits.data_ptr);
+#if defined(__ANDROID__) && defined(__aarch64__)
+            return greedy_index(data, size);
+#else
+            size_t best = 0, i = 1;
+#if defined(RWKV_MOBILE_USE_SSE_TOPK_PREFILTER) && (defined(_WIN32) || defined(__linux__))
+            for (; i + 8 <= size; i += 8) {
+                const auto threshold = _mm_set1_ps(data[best]);
+                const auto lo = _mm_cmpgt_ps(_mm_loadu_ps(data + i), threshold);
+                const auto hi = _mm_cmpgt_ps(_mm_loadu_ps(data + i + 4), threshold);
+                if (!_mm_movemask_ps(_mm_or_ps(lo, hi))) continue;
+                for (size_t j = i; j < i + 8; ++j) if (data[j] > data[best]) best = j;
+            }
+#endif
+            for (; i < size; ++i) if (data[i] > data[best]) best = i;
+            return static_cast<int>(best);
+#endif
         } else {
             // TODO
             return 0;
@@ -180,6 +243,27 @@ int NucleusSampler::sample(const Tensor1D & logits, const size_t size, float tem
             push_logit(data[i], (int)i);
         }
 #if defined(RWKV_MOBILE_USE_NEON_TOPK_PREFILTER)
+#if defined(__ANDROID__) && defined(__aarch64__)
+        // The minimum of a full heap never decreases. Preselect lanes
+        // against the old minimum, then visit candidates in original order.
+        for (; i + 16 <= size; i += 16) {
+            const auto floor = vdupq_n_f32(probs_buffer[0]);
+            const auto a = vcgtq_f32(vld1q_f32(data + i), floor);
+            const auto b = vcgtq_f32(vld1q_f32(data + i + 4), floor);
+            const auto c = vcgtq_f32(vld1q_f32(data + i + 8), floor);
+            const auto d = vcgtq_f32(vld1q_f32(data + i + 12), floor);
+            const auto ab = vcombine_u16(vmovn_u32(a), vmovn_u32(b));
+            const auto cd = vcombine_u16(vmovn_u32(c), vmovn_u32(d));
+            const auto lanes = vcombine_u8(vmovn_u16(ab), vmovn_u16(cd));
+            uint64_t hits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(
+                vreinterpretq_u16_u8(lanes), 4)), 0) & 0x1111111111111111ULL;
+            while (hits) {
+                const int offset = __builtin_ctzll(hits) / 4;
+                push_logit(data[i + offset], int(i + offset));
+                hits &= hits - 1;
+            }
+        }
+#endif
         for (; i + 4 <= size; i += 4) {
             float32x4_t values = vld1q_f32(data + i);
             uint32x4_t mask = vcgtq_f32(values, vdupq_n_f32(probs_buffer[0]));
@@ -216,7 +300,22 @@ int NucleusSampler::sample(const Tensor1D & logits, const size_t size, float tem
         }
     } else if (logits.dtype == TensorDType::F16) {
         const half_float::half *data = static_cast<const half_float::half*>(logits.data_ptr);
-        for (size_t i = 0; i < size; ++i) {
+        size_t i = 0;
+#if defined(__ANDROID__) && defined(__aarch64__)
+        for (; i < size && heap_size < top_k; ++i) push_logit(float(data[i]), int(i));
+        // Compare in FP32 to match the heap. The minimum cannot decrease once
+        // the heap is full, so a group with no contenders is safe to skip.
+        for (; i + 8 <= size; i += 8) {
+            uint16x8_t bits;
+            std::memcpy(&bits, data + i, sizeof(bits));
+            const auto lo = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(bits)));
+            const auto hi = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(bits)));
+            const auto floor = vdupq_n_f32(probs_buffer[0]);
+            if (!vmaxvq_u32(vorrq_u32(vcgtq_f32(lo, floor), vcgtq_f32(hi, floor)))) continue;
+            for (size_t j = i; j < i + 8; ++j) push_logit(float(data[j]), int(j));
+        }
+#endif
+        for (; i < size; ++i) {
             push_logit((float)data[i], (int)i);
         }
     } else {

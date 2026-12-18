@@ -3,6 +3,7 @@
 #include <thread>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #if defined(__APPLE__)
@@ -20,7 +21,9 @@
 
 #include "backend.h"
 #include "llama_cpp_backend.h"
+#include "prompt_tail.h"
 #include "cpu_thread_policy.h"
+#include "../desktop_cpu_budget.h"
 #include "c_api.h"
 #include "llama.h"
 #include "llama-model.h"
@@ -127,6 +130,9 @@ int llama_cpp_backend::decode(llama_batch batch) {
 #if defined(__ANDROID__)
     ScopedAndroidCpuAffinity restore_affinity(automatic_cpu_mask);
 #endif
+#ifdef RWKV_MOBILE_CPU_PAIR
+    PrefixRows::Scope scope(cpu_capture ? &cache : nullptr);
+#endif
     return llama_decode(ctx, batch);
 }
 
@@ -203,6 +209,9 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
         model_params.n_gpu_layers = args->n_gpu_layers;
     }
 
+#ifdef RWKV_MOBILE_CPU_PAIR
+    if (draft_only) model_params.n_gpu_layers = 0;
+#endif
     LOGI("n_gpu_layers: %d", model_params.n_gpu_layers);
     model = llama_model_load_from_file(model_path.c_str(), model_params);
     if (!model) {
@@ -212,7 +221,11 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
     llama_context_params ctx_params = llama_context_default_params();
 #if defined(__ANDROID__)
     automatic_cpu_mask.clear();
+#ifdef RWKV_MOBILE_CPU_PAIR
+    if (!draft_only && (model_params.n_gpu_layers == 0 || model->devices.empty()) && model->arch == LLM_ARCH_RWKV7 &&
+#else
     if ((model_params.n_gpu_layers == 0 || model->devices.empty()) && model->arch == LLM_ARCH_RWKV7 &&
+#endif
         !std::getenv("RWKV_LLAMACPP_THREADS") && !std::getenv("RWKV_LLAMACPP_CPUSET")) {
         automatic_cpu_mask = android_performance_cpu_mask();
         if (!automatic_cpu_mask.empty()) {
@@ -228,6 +241,15 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
     ctx_params.n_ctx = n_ctx_per_seq * (uint32_t) kMaxBatchSlots;
     ctx_params.n_seq_max = kMaxBatchSlots;
     ctx_params.kv_unified = false;
+#ifdef RWKV_MOBILE_CPU_PAIR
+    if (draft_only) {
+        // This context only runs a single stream and consumes at most 128
+        // actual tokens at a time. Keep the target's batch settings intact.
+        ctx_params.n_ctx = n_ctx_per_seq;
+        ctx_params.n_seq_max = 1;
+        ctx_params.n_batch = ctx_params.n_ubatch = 128;
+    }
+#endif
 #if defined(__APPLE__) && TARGET_OS_OSX
     if (model_params.n_gpu_layers == 0) {
         ctx_params.n_threads = ctx_params.n_threads_batch =
@@ -236,21 +258,29 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
     }
 #endif
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))
-    if (desktop_llama_cpu_only(model_params.n_gpu_layers, !model->devices.empty())) {
-        const unsigned int available = std::max(1u, std::thread::hardware_concurrency());
 #if defined(__x86_64__) || defined(_M_X64)
-        ctx_params.n_threads = ctx_params.n_threads_batch = desktop_llama_cpu_threads(available);
+    DesktopCpuBudget cpu{};
+#endif
+    if (desktop_llama_cpu_only(model_params.n_gpu_layers, !model->devices.empty())) {
+#if defined(__x86_64__) || defined(_M_X64)
+        cpu = desktop_cpu_budget();
+        const int fallback = desktop_llama_cpu_threads(cpu.available);
+        ctx_params.n_threads = desktop_workers(cpu, fallback, false);
+        ctx_params.n_threads_batch = desktop_workers(cpu, fallback, true);
 #else
+        const unsigned int available = std::max(1u, std::thread::hardware_concurrency());
         ctx_params.n_threads = ctx_params.n_threads_batch = static_cast<int>(std::min(12u, available));
 #endif
     }
 #endif
+    bool explicit_decode = false;
     if (const char *value = std::getenv("RWKV_LLAMACPP_THREADS")) {
         errno = 0;
         char *end = nullptr;
         const long requested = std::strtol(value, &end, 10);
         if (errno == 0 && end != value && *end == '\0' && requested > 0 && requested <= GGML_MAX_N_THREADS) {
             ctx_params.n_threads = ctx_params.n_threads_batch = static_cast<int>(requested);
+            explicit_decode = true;
         }
     }
 #if defined(_WIN32) || defined(__ANDROID__) || defined(__OHOS__)
@@ -280,8 +310,31 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
         return fallback;
     };
     ctx_params.n_threads = requested_threads("RWKV_LLAMACPP_THREADS", ctx_params.n_threads);
-    ctx_params.n_threads_batch = requested_threads("RWKV_LLAMACPP_THREADS_BATCH", ctx_params.n_threads);
+    ctx_params.n_threads_batch = requested_threads("RWKV_LLAMACPP_THREADS_BATCH", ctx_params.n_threads_batch);
+#ifdef RWKV_MOBILE_CPU_PAIR
+    if (draft_only) ctx_params.n_threads = ctx_params.n_threads_batch = std::min(std::getenv("RWKV_SPEC_SINGLE") ? 1 : 4,ctx_params.n_threads);
+#endif
     LOGI("llama.cpp effective CPU threads: decode=%d batch=%d", ctx_params.n_threads, ctx_params.n_threads_batch);
+#endif
+    decode_choice = {};
+#if (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))) && (defined(__x86_64__) || defined(_M_X64))
+#ifdef RWKV_MOBILE_CPU_PAIR
+    if (!draft_only && !explicit_decode && cpu.available > 0 && model->arch == LLM_ARCH_RWKV7) {
+#else
+    if (!explicit_decode && cpu.available > 0 && model->arch == LLM_ARCH_RWKV7) {
+#endif
+        const int low = conservative_decode_workers(cpu, desktop_llama_cpu_threads(cpu.available));
+        decode_choice.start(ctx_params.n_threads, low, ctx_params.n_threads_batch);
+        LOGI("llama.cpp automatic CPU budget=%u single_thread_per_core=%d low=%d high=%d batch=%d",
+             cpu.available, (int)cpu.single_thread_per_core, decode_choice.low(),
+             decode_choice.high(), ctx_params.n_threads_batch);
+    }
+#else
+    (void)explicit_decode;
+#endif
+#ifdef RWKV_MOBILE_CPU_PAIR
+    if (draft_only) ctx_params.n_threads = ctx_params.n_threads_batch = std::min(std::getenv("RWKV_SPEC_SINGLE") ? 1 : 4,ctx_params.n_threads);
+    cpu_capture = !draft_only && (model_params.n_gpu_layers == 0 || model->devices.empty()) && model->arch == LLM_ARCH_RWKV7;
 #endif
     ctx = llama_init_from_model(model, ctx_params);
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))
@@ -309,7 +362,19 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
 #endif
 #endif
 
-#if defined(__ANDROID__) || defined(__OHOS__)
+#if defined(RWKV_LINUX_GGML_POOL)
+    // The context borrows this pool for both generation and prompt batches.
+    // Keep the worker count per graph, but allocate for the larger of the two.
+    if (desktop_llama_cpu_only(model_params.n_gpu_layers, !model->devices.empty())) {
+        const int workers = std::max(ctx_params.n_threads, ctx_params.n_threads_batch);
+        auto params = ggml_threadpool_params_default(workers);
+        threadpool = ggml_threadpool_new(&params);
+        if (threadpool) {
+            llama_attach_threadpool(ctx, threadpool, threadpool);
+            LOGI("llama.cpp shared CPU worker pool: %d", workers);
+        }
+    }
+#elif defined(__ANDROID__) || defined(__OHOS__)
     const long online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
     int n_threads = online_cpus > 0 ? (int) online_cpus : (int) std::thread::hardware_concurrency();
 #if defined(__ANDROID__)
@@ -321,6 +386,9 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
             n_threads = requested;
         }
     }
+#ifdef RWKV_MOBILE_CPU_PAIR
+    if (draft_only) n_threads = std::min(std::getenv("RWKV_SPEC_SINGLE") ? 1 : 4,n_threads);
+#endif
     if (n_threads > 0) {
         llama_set_n_threads(ctx, n_threads, n_threads);
         ggml_threadpool_params threadpool_params = ggml_threadpool_params_default(n_threads);
@@ -390,10 +458,137 @@ int llama_cpp_backend::load_model(std::string model_path, void * extra) {
 }
 
 int llama_cpp_backend::eval(int id, Tensor1D & logits) {
+    const bool sample = decode_choice.sampling();
+    using Clock = std::chrono::steady_clock;
+    const auto start = sample ? Clock::now() : Clock::time_point{};
     const int ret = eval_deferred(id);
-    return ret == RWKV_SUCCESS ? finish_deferred(logits) : ret;
+    const int result = ret == RWKV_SUCCESS ? finish_deferred(logits) : ret;
+    if (sample && result == RWKV_SUCCESS) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start);
+        const bool changed = decode_choice.record(us.count());
+        if (changed) llama_set_n_threads(ctx, decode_choice.current(), decode_choice.batch());
+        if (changed || !decode_choice.sampling()) {
+            LOGI("llama.cpp auto decode=%d batch=%d settled=%d", decode_choice.current(),
+                 decode_choice.batch(), (int)!decode_choice.sampling());
+        }
+    }
+    return result;
 }
 
+#ifdef RWKV_MOBILE_CPU_PAIR
+// Keep the states after rows 1 .. width-1. llama.cpp already owns the final state.
+
+#ifdef RWKV_CPU_HAS_Q4K_VERIFY4
+extern "C" bool rwkv_q4k_has_four();
+#endif
+
+bool llama_cpp_backend::can_verify_four() const {
+#ifdef RWKV_CPU_HAS_Q4K_VERIFY4
+    // Limit the optional packed path to the tested RWKV7 Q4_K_M shape.
+    // Smaller models and non-VNNI hosts stay on ordered two/three-row GEMVs.
+    if (!cpu_capture || !model || hidden_size!=2560 || vocab_size!=65536 ||
+        llama_model_n_layer(model)!=32 || !rwkv_q4k_has_four())return false;
+    char type[16]={};
+    return llama_model_meta_val_str(model,"general.file_type",type,sizeof(type))>0 &&
+        std::strcmp(type,std::to_string(int(LLAMA_FTYPE_MOSTLY_Q4_K_M)).c_str())==0;
+#else
+    return false;
+#endif
+}
+
+int llama_cpp_backend::verify_rows(const std::vector<int> & ids, std::vector<Tensor1D> & output) {
+    const int n = int(ids.size());
+    if (!ctx || !cpu_capture || model->arch != LLM_ARCH_RWKV7 || (n!=2 && n!=3 && n!=4) ||
+        llama_n_batch(ctx) < unsigned(n) || llama_n_ubatch(ctx) < unsigned(n)) return RWKV_ERROR_UNSUPPORTED;
+    auto mem = static_cast<llama_memory_recurrent *>(llama_get_memory(ctx));
+    if (!mem || mem->cells.empty() || mem->r_l.size()!=mem->s_l.size() || mem->r_l.empty()) return RWKV_ERROR_UNSUPPORTED;
+    cache.layers.resize(mem->r_l.size());
+    for (size_t i=0; i<mem->r_l.size(); ++i) {
+        auto r = mem->r_l[i], s = mem->s_l[i];
+        if (!r || !s || r->type!=GGML_TYPE_F32 || s->type!=GGML_TYPE_F32 ||
+            !ggml_backend_buffer_is_host(r->buffer) || !ggml_backend_buffer_is_host(s->buffer) ||
+            r->ne[0]!=2*hidden_size || s->ne[0]!=64*hidden_size) return RWKV_ERROR_UNSUPPORTED;
+        auto & c=cache.layers[i];
+        if (c.shift.size() < size_t((n-1)*r->ne[0])) c.shift.resize((n-1)*r->ne[0]);
+        if (c.recurrent.size() < size_t((n-1)*s->ne[0])) c.recurrent.resize((n-1)*s->ne[0]);
+        c.seen_recurrent=c.seen_shift=0;
+    }
+    llama_token input[4];
+    std::copy(ids.begin(),ids.end(),input);
+    int8_t rows[4]={1,1,1,1};
+    auto batch = llama_batch_get_one(input,n);
+    batch.logits = rows;
+    cache.width = n;
+    int status = decode(batch);
+    llama_synchronize(ctx);
+    cache.width = 0;
+    if (status != 0) return RWKV_ERROR_EVAL;
+    for (auto & c : cache.layers) if (c.seen_recurrent != n || c.seen_shift != n) {
+        LOGE("RWKV25 capture missing %d %d expected %d",c.seen_recurrent,c.seen_shift,n);
+        return RWKV_ERROR_EVAL;
+    }
+    pending_checkpoint_states[0] = replayable_state{};
+    output.resize(n);
+    for(int j=0;j<n;++j)
+        if(make_logits_tensor_view(llama_get_logits_ith(ctx,j),vocab_size,output[j]))return RWKV_ERROR_EVAL;
+    return RWKV_SUCCESS;
+}
+
+int llama_cpp_backend::retain_prefix(int accepted, int width) {
+    if (accepted==width) return RWKV_SUCCESS;
+    if (accepted<1 || (width!=2 && width!=3 && width!=4) || accepted>width) return RWKV_ERROR_EVAL;
+    auto mem=static_cast<llama_memory_recurrent *>(llama_get_memory(ctx));
+    const int tail=mem->cells.at(0).tail;
+    if(tail<0 || size_t(tail)>=mem->cells.size() || mem->cells[tail].seq_id.size()!=1 ||
+       !mem->cells[tail].has_seq_id(0)) return RWKV_ERROR_EVAL;
+    for (size_t i=0; i<cache.layers.size(); ++i) {
+        auto & c=cache.layers[i];
+        if(c.seen_recurrent!=width || c.seen_shift!=width)return RWKV_ERROR_EVAL;
+        auto r=mem->r_l[i],s=mem->s_l[i];
+        std::memcpy((char*)r->data + tail*r->nb[1], c.shift.data()+(accepted-1)*r->ne[0], r->ne[0]*sizeof(float));
+        std::memcpy((char*)s->data + tail*s->nb[1], c.recurrent.data()+(accepted-1)*s->ne[0], s->ne[0]*sizeof(float));
+    }
+    mem->seq_add(0,0,-1,accepted-width);
+    return RWKV_SUCCESS;
+}
+
+// The small model always uses one recurrent cell. Preserve it only while
+// trying a second guess. No main-model state is ever borrowed by the draft.
+bool llama_cpp_backend::draft_prefix(bool restore,int steps) {
+    if(!draft_only || !ctx || !model || model->arch!=LLM_ARCH_RWKV7)return false;
+    const auto mem=static_cast<llama_memory_recurrent *>(llama_get_memory(ctx));
+    if(!mem || mem->cells.size()!=1 || !mem->cells[0].has_seq_id(0) ||
+       mem->r_l.size()!=mem->s_l.size() || mem->r_l.empty())return false;
+    if(restore && cache.layers.size()!=mem->r_l.size())return false;
+    if(!restore)cache.layers.resize(mem->r_l.size());
+    for(size_t i=0;i<mem->r_l.size();++i){
+        auto r=mem->r_l[i], s=mem->s_l[i];
+        auto & row=cache.layers[i];
+        if(!r || !s || r->type!=GGML_TYPE_F32 || s->type!=GGML_TYPE_F32 ||
+           !ggml_backend_buffer_is_host(r->buffer) || !ggml_backend_buffer_is_host(s->buffer) ||
+           !ggml_is_contiguous(r) || !ggml_is_contiguous(s))return false;
+        if(restore){
+            if(row.shift.size()!=size_t(r->ne[0]) || row.recurrent.size()!=size_t(s->ne[0]))return false;
+            std::memcpy(r->data,row.shift.data(),row.shift.size()*sizeof(float));
+            std::memcpy(s->data,row.recurrent.data(),row.recurrent.size()*sizeof(float));
+        }else{
+            row.shift.resize(r->ne[0]); row.recurrent.resize(s->ne[0]);
+            std::memcpy(row.shift.data(),r->data,row.shift.size()*sizeof(float));
+            std::memcpy(row.recurrent.data(),s->data,row.recurrent.size()*sizeof(float));
+        }
+    }
+    if(restore)mem->seq_add(0,0,-1,-steps);
+    return true;
+}
+
+int llama_cpp_backend::draft_forward(const int *tokens,int n, Tensor1D & scores) {
+    if(!draft_only || !ctx || n<=0 || n>int(llama_n_batch(ctx)))return RWKV_ERROR_EVAL;
+    auto batch=llama_batch_get_one(const_cast<int *>(tokens),n);
+    if(decode(batch)!=0)return RWKV_ERROR_EVAL;
+    return finish_deferred(scores);
+}
+
+#endif
 int llama_cpp_backend::eval_deferred(int id) {
     if (!ctx) return RWKV_ERROR_EVAL;
     llama_batch batch = llama_batch_get_one(&id, 1);
@@ -412,6 +607,19 @@ int llama_cpp_backend::eval(std::vector<int> ids, Tensor1D & logits) {
         return RWKV_ERROR_BACKEND | RWKV_ERROR_INVALID_PARAMETERS;
     }
 
+#if (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__) && !defined(__OHOS__))) && (defined(__x86_64__) || defined(_M_X64))
+    // RWKV7 needs the final logits only. Avoid a second graph launch and
+    // switching to the single-token graph at the end of every prompt chunk.
+    // Multi-token kernels can round differently from the final single-token step.
+    if (ctx && model->arch == LLM_ARCH_RWKV7 && ids.size() > 1 &&
+        gguf_fast_prefill() && !std::getenv("RWKV_DISABLE_BATCH_LAST")) {
+        auto batch = llama_batch_get_one(ids.data(), static_cast<int32_t>(ids.size()));
+        if (decode(batch) != 0) return RWKV_ERROR_EVAL;
+        if (!pending_checkpoint_states.empty()) pending_checkpoint_states[0] = replayable_state{};
+        return finish_deferred(logits);
+    }
+#endif
+
     if (ids.size() > 1) {
         std::vector<int> prefix(ids.begin(), ids.end() - 1);
         llama_batch prefix_batch = llama_batch_get_one(prefix.data(), prefix.size());
@@ -422,7 +630,9 @@ int llama_cpp_backend::eval(std::vector<int> ids, Tensor1D & logits) {
         }
     }
 
-    return eval(ids.back(), logits);
+    // Exclude the prompt tail from the decode calibration windows.
+    const int ret = eval_deferred(ids.back());
+    return ret == RWKV_SUCCESS ? finish_deferred(logits) : ret;
 }
 
 int llama_cpp_backend::eval_batch(std::vector<std::vector<int>> ids, Tensor1D & logits) {

@@ -12,10 +12,42 @@
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
+#if defined(__ANDROID__)
+#include <cstdlib>
+#include <mutex>
+#include <sys/system_properties.h>
+#endif
 
 namespace rwkvmobile {
 
 namespace {
+
+#if defined(__ANDROID__)
+// The NP9 SDK reads its scenario only while creating executions. Keep the
+// default local to MT6993 initialization and respect explicit SDK overrides.
+class ScopedNp9Scenario {
+    static constexpr const char* key = "RWKV_MTK_QOS_SCENARIO";
+    static std::mutex& init_mutex() {
+        static std::mutex mutex;
+        return mutex;
+    }
+    std::lock_guard<std::mutex> guard{init_mutex()};
+    bool installed = false;
+public:
+    ScopedNp9Scenario() {
+        if (std::getenv(key) != nullptr) return;
+        char soc[PROP_VALUE_MAX] = {};
+        __system_property_get("ro.hardware", soc);
+        if (std::strcmp(soc, "mt6993") == 0) {
+            installed = ::setenv(key, "performance", 0) == 0;
+            if (installed) LOGI("[mtk_np9] MT6993 performance scenario requested");
+        }
+    }
+    ~ScopedNp9Scenario() {
+        if (installed) ::unsetenv(key);
+    }
+};
+#endif
 
 struct TypedMtkRwkvApi {
     using SetLogCallbackFn = void (*)(neuron_rwkv_log_callback_t cb, void* user_data);
@@ -304,7 +336,13 @@ int mtk_np9_backend::load_model(std::string model_path, void * extra) {
         // Ensure callback is set before runtime init so init-time logs are captured.
         mtk_api(_library).set_log_callback(mtk_np9_librwkv_mtk_log_cb, nullptr);
 
-        if (!mtk_api(_library).init(&_runtime, loaded.modelOptions, loaded.runtimeOptions)) {
+        const bool initialized = [&]() {
+#if defined(__ANDROID__)
+            ScopedNp9Scenario scenario;
+#endif
+            return mtk_api(_library).init(&_runtime, loaded.modelOptions, loaded.runtimeOptions);
+        }();
+        if (!initialized) {
             LOGE("[mtk_np9] neuron_rwkv_init failed\n");
             loaded.unmapAfterInit();
             _runtime = nullptr;
