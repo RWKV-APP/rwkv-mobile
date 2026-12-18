@@ -101,11 +101,7 @@ int execution_provider::register_state_checkpoint_with_state(state_node* &node, 
     new_node->state = std::move(state);
     new_node->activation_count = node->activation_count;
 
-    std::string debug_msg = "register_state_checkpoint: new node ids: ";
-    for (auto id : new_node->ids) {
-        debug_msg += std::to_string(id) + " ";
-    }
-    LOGD("%s\n", debug_msg.c_str());
+    LOGD("register_state_checkpoint: %zu tokens\n", new_node->ids.size());
 
     node->children.push_back(std::move(new_node));
     node = node->children.back().get();

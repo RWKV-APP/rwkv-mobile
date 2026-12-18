@@ -53,6 +53,12 @@
 
 #ifdef ENABLE_MLX
 #include "mlx_rwkv_backend.h"
+#ifdef ENABLE_APPLE_METAL_Q6
+#include "backends/metal/metal_backend.h"
+#ifdef RWKV_IOS_HYBRID
+#include "backends/metal/ios_hybrid/metal_policy.hpp"
+#endif
+#endif
 #endif
 
 #ifdef ENABLE_PALM
@@ -240,10 +246,23 @@ static std::string suffix_after_last_chat_role_marker(const ModelInstance &model
     return "";
 }
 
+#if defined(RWKV_APPLE_CHAT_TRACE) && defined(ENABLE_APPLE_METAL_Q6)
+// Debug-only observation of a normal chat. No prompts or responses are logged.
+struct AppleChatCounters {
+    int64_t count[2]{};
+    int64_t micros[2]{};
+};
+static thread_local AppleChatCounters observed;
+#endif
+
 void Runtime::_record_speed_sample(ModelInstance& model, bool is_prefill, int tokens, int64_t duration_us) {
     if (tokens <= 0 || duration_us <= 0) {
         return;
     }
+#if defined(RWKV_APPLE_CHAT_TRACE) && defined(ENABLE_APPLE_METAL_Q6)
+    observed.count[is_prefill] += tokens;
+    observed.micros[is_prefill] += duration_us;
+#endif
     ModelInstance::SpeedSample sample;
     sample.tokens = tokens;
     sample.duration_us = duration_us;
@@ -450,6 +469,13 @@ int Runtime::load_model(std::string model_path, std::string backend_name, std::s
         return ret_model_id;
     }
 
+#ifdef ENABLE_APPLE_METAL_Q6
+#ifdef RWKV_IOS_HYBRID
+    apple_metal::LoadGuard metal_load;
+#endif
+    bool metal_candidate = false;
+    bool paired = false;
+#endif
     // 1. Create and initialize backend
     if (backend_id == RWKV_BACKEND_WEBRWKV) {
 #ifdef ENABLE_WEBRWKV
@@ -517,8 +543,30 @@ int Runtime::load_model(std::string model_path, std::string backend_name, std::s
 #endif
     } else if (backend_id == RWKV_BACKEND_MLX) {
 #ifdef ENABLE_MLX
-        model_instance->backend = std::unique_ptr<execution_provider, std::function<void(execution_provider*)>>(new mlx_rwkv_backend,
-            [](execution_provider *p) { delete (mlx_rwkv_backend*)p; });
+#ifdef ENABLE_APPLE_METAL_Q6
+        // Versioned load options from a capability-checked Apple client.
+        // Unmodified MLX callers keep the original provider, including batch.
+        const std::string pair_prefix = "rwkv-metal-spec-v1://";
+        const std::string fast_prefix = "rwkv-metal-v1://";
+        paired = model_path.rfind(pair_prefix, 0) == 0;
+        const bool fast = model_path.rfind(fast_prefix, 0) == 0;
+        if (paired || fast) model_path.erase(0, paired ? pair_prefix.size() : fast_prefix.size());
+        bool use_metal = (paired || fast) && !std::getenv("RWKV_DISABLE_METAL_Q6");
+#ifdef RWKV_IOS_HYBRID
+        if (use_metal) use_metal = apple_metal::beginLoad(metal_load, paired);
+#endif
+        if (use_metal) {
+            model_instance->backend = try_metal_backend(model_path, paired);
+            metal_candidate = bool(model_instance->backend);
+        }
+#endif
+        if (!model_instance->backend) {
+#ifdef RWKV_IOS_HYBRID
+            metal_load.finish(false);
+#endif
+            model_instance->backend = decltype(model_instance->backend)(
+                new mlx_rwkv_backend, [](execution_provider *p) { delete static_cast<mlx_rwkv_backend *>(p); });
+        }
 #else
         LOGE("MLX backend is not supported on this platform\n");
         return ret_model_id;
@@ -539,19 +587,36 @@ int Runtime::load_model(std::string model_path, std::string backend_name, std::s
     int ret = model_instance->backend->init(extra);
     if (ret) {
         LOGE("Failed to initialize backend: %s, errno = %d\n", backend_name.c_str(), ret);
-        return ret_model_id;
+#ifdef ENABLE_APPLE_METAL_Q6
+        if (!metal_candidate)
+#endif
+            return ret_model_id;
+    } else {
+        // 2. Load model (expose backend for progress polling during async load)
+        {
+            std::lock_guard<std::mutex> lock(_loading_backend_mutex);
+            _loading_backend = model_instance->backend.get();
+        }
+        ret = model_instance->backend->load_model(model_path, extra);
+        {
+            std::lock_guard<std::mutex> lock(_loading_backend_mutex);
+            _loading_backend = nullptr;
+        }
     }
-
-    // 2. Load model (expose backend for progress polling during async load)
-    {
-        std::lock_guard<std::mutex> lock(_loading_backend_mutex);
-        _loading_backend = model_instance->backend.get();
+#ifdef ENABLE_APPLE_METAL_Q6
+    // Never retain both copies of the weights or switch providers mid-stream.
+    if (ret && metal_candidate) {
+#ifdef RWKV_IOS_HYBRID
+        metal_load.finish(false);
+#endif
+        metal_candidate = false;
+        LOGI("Apple Q6 unavailable, retrying the original MLX loader\n");
+        model_instance->backend = decltype(model_instance->backend)(
+            new mlx_rwkv_backend, [](execution_provider *p) { delete static_cast<mlx_rwkv_backend *>(p); });
+        ret = model_instance->backend->init(extra);
+        if (!ret) ret = model_instance->backend->load_model(model_path, extra);
     }
-    ret = model_instance->backend->load_model(model_path, extra);
-    {
-        std::lock_guard<std::mutex> lock(_loading_backend_mutex);
-        _loading_backend = nullptr;
-    }
+#endif
     if (ret) {
         LOGE("Failed to load model from: %s, errno = %d\n", model_path.c_str(), ret);
         return -ret;
@@ -610,13 +675,37 @@ int Runtime::load_model(std::string model_path, std::string backend_name, std::s
 
     // 5. Store the instance and return its ID
     ret_model_id = next_model_id;
+#ifdef ENABLE_APPLE_METAL_Q6
+    if (metal_candidate) {
+        register_metal_backend(model_instance->backend.get(), ret_model_id);
+#ifdef RWKV_IOS_HYBRID
+        // Both variants can adopt a verified row. Charge the full elapsed window.
+        model_instance->paired_decode = true;
+#else
+        model_instance->paired_decode = paired;
+#endif
+    }
+#endif
     _models[ret_model_id] = std::move(model_instance);
     _models[ret_model_id]->model_path = model_path;
     _models[ret_model_id]->backend_name = backend_name;
     _models[ret_model_id]->tokenizer_path = tokenizer_path;
 
     // pre-prefill "User"
-    prefill_to_cache(ret_model_id, _models[ret_model_id]->bos_token + _models[ret_model_id]->user_role);
+    ret = prefill_to_cache(ret_model_id, _models[ret_model_id]->bos_token + _models[ret_model_id]->user_role);
+#if defined(ENABLE_APPLE_METAL_Q6) && defined(RWKV_IOS_HYBRID)
+    if (metal_candidate) {
+        // A tokenizer-free client does not populate the chat cache.
+        const bool ready = tokenizer_path.empty() || ret == RWKV_SUCCESS;
+        metal_load.finish(ready);
+        if (!ready) {
+            release_model(ret_model_id);
+            // The Apple prefix was stripped above. Never retry a nested URI.
+            if (model_path.rfind("rwkv-metal", 0) == 0) return -1;
+            return load_model(model_path, backend_name, tokenizer_path, extra);
+        }
+    }
+#endif
 
     return ret_model_id;
 }
@@ -909,7 +998,7 @@ int Runtime::eval_logits(int model_id, int id, Tensor1D & logits) {
     int ret = model->backend->eval(id, logits);
     auto end = std::chrono::high_resolution_clock::now();
     const int64_t duration_us = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-    _record_speed_sample(*model, /*is_prefill=*/false, /*tokens=*/1, duration_us);
+    _record_speed_sample(*model, /*is_prefill=*/false, /*tokens=*/1, std::max<int64_t>(1, duration_us));
     return ret;
 }
 
@@ -1454,6 +1543,16 @@ std::string Runtime::get_state_cache_info(int model_id) {
     return state_cache_info;
 }
 
+// Call with response_buffer_mutex held. Non-callback clients decode lazily.
+// Flush the final span before trimming so polling cadence cannot change text.
+static void flush_response_ids(ModelInstance &model) {
+    const int total = static_cast<int>(model.response_buffer_ids.size());
+    for (int i = model.response_buffer_decoded_tokens; i < total; ++i) {
+        model.response_buffer += model.tokenizer->decode(model.response_buffer_ids[i]);
+    }
+    model.response_buffer_decoded_tokens = total;
+}
+
 int Runtime::chat(int model_id, std::vector<std::string> inputs,
     const int max_length, void (*callback)(const char *, const int, const char *),
     bool enable_reasoning, bool force_reasoning, bool add_generation_prompt, int force_lang, std::vector<std::string> roles_map) {
@@ -1461,6 +1560,10 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
         return RWKV_ERROR_RUNTIME | RWKV_ERROR_INVALID_PARAMETERS;
     }
     auto &model = _models.at(model_id);
+#if defined(RWKV_APPLE_CHAT_TRACE) && defined(ENABLE_APPLE_METAL_Q6)
+    observed = {};
+    auto chat_begin = std::chrono::steady_clock::now();
+#endif
     DecodeStepTiming call_timing("chat_call", model_id, -1, 1);
     if (model->backend == nullptr || model->tokenizer == nullptr) {
         return RWKV_ERROR_RUNTIME | RWKV_ERROR_INVALID_PARAMETERS;
@@ -1489,26 +1592,38 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
     auto input_text = apply_chat_template(model_id, inputs, enable_reasoning, add_generation_prompt, roles_map);
     LOGD("Applied chat template: \"%s\"\n", input_text.c_str());
     std::vector<int> text_ids = model->tokenizer->encode(input_text);
-    std::string debug_msg = "text_ids: ";
-    for (auto id : text_ids) {
-        debug_msg += std::to_string(id) + " ";
-    }
-    LOGD("%s\n", debug_msg.c_str());
+    LOGD("chat input tokens: %zu\n", text_ids.size());
 
     Tensor1D logits;
     std::vector<int> tokens_to_prefill;
     auto node = model->backend->match_and_load_state(text_ids, tokens_to_prefill);
-    LOGI("matched state cache for prefix: \"%s\"", escape_special_chars(model->tokenizer->decode(node->ids)).c_str());
+    LOGD("matched state cache for prefix (%zu tokens)\n", node->ids.size());
 
     if (tokens_to_prefill.size() > 0) {
         reset_inference_speed_stats(model_id);
         _prefill_progress_start(model_id, tokens_to_prefill.size());
         auto text_to_prefill = model->tokenizer->decode(tokens_to_prefill);
-        LOGI("new text to prefill: \"%s\"", escape_special_chars(text_to_prefill).c_str());
+        LOGD("prefill tokens: %zu\n", tokens_to_prefill.size());
 
         // Split text by image tags and token count, then process each chunk
         int checkpoint_interval = _get_prefill_checkpoint_interval((int) tokens_to_prefill.size());
         auto token_chunks = split_text_by_image_and_token_num(text_to_prefill, checkpoint_interval, model_id);
+#ifdef RWKV_IOS_HYBRID
+        // The template creates a short independent Assistant suffix. Keep all
+        // IDs and their order, but avoid a second full pass through the weights.
+        // Don't merge image boundaries, turns in history, or long checkpoints.
+        if (model->paired_decode && add_generation_prompt && inputs.size() == 1 &&
+            token_chunks.size() == 2 && !token_chunks[0].is_image && !token_chunks[1].is_image &&
+            token_chunks[1].tokens.size() <= 16 && tokens_to_prefill.size() <= 512) {
+            auto combined = token_chunks[0].tokens;
+            const auto &tail = token_chunks[1].tokens;
+            combined.insert(combined.end(), tail.begin(), tail.end());
+            if (combined == tokens_to_prefill) {
+                token_chunks[0].tokens = std::move(combined);
+                token_chunks.resize(1);
+            }
+        }
+#endif
 
         for (const auto& chunk : token_chunks) {
             if (chunk.is_image) {
@@ -1558,7 +1673,7 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
                         LOGE("failed to register state checkpoint for image chunk\n");
                         return ret;
                     }
-                    LOGI("registered state for text: \"%s\"", escape_special_chars(model->tokenizer->decode(node->ids)).c_str());
+                    LOGD("registered state for text (%zu tokens)\n", node->ids.size());
                 }
             } else {
                 if (chunk.tokens.empty()) {
@@ -1577,7 +1692,7 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
                     LOGE("failed to register state checkpoint\n");
                     return ret;
                 }
-                LOGI("registered state for text: \"%s\"", escape_special_chars(model->tokenizer->decode(node->ids)).c_str());
+                LOGD("registered state for text (%zu tokens)\n", node->ids.size());
             }
         }
     }
@@ -1658,6 +1773,13 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
         }
     }
 
+#ifdef RWKV_IOS_HYBRID
+    struct GenerationScope {
+        execution_provider *backend;
+        ~GenerationScope() { if (backend) hybrid_end(backend); }
+    } scope{model->paired_decode ? model->backend.get() : nullptr};
+    if (scope.backend) hybrid_begin(scope.backend, text_ids);
+#endif
     int decoded_idx = 0;
     bool is_pseudo_thinking = enable_reasoning && has_prefilled_thinking_end(response_prefix);
     bool thinking_end_tag_found = is_pseudo_thinking;
@@ -1875,9 +1997,10 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
             LOGE("failed to register state checkpoint\n");
             return ret;
         }
-        LOGI("registered state for text: \"%s\"", escape_special_chars(model->tokenizer->decode(node->ids)).c_str());
+        LOGD("registered state for text (%zu tokens)\n", node->ids.size());
         {
             std::lock_guard<std::mutex> lock(model->response_buffer_mutex);
+            flush_response_ids(*model);
             if (model->response_buffer.size() > 0 && model->response_buffer[0] == ' ') {
                 model->response_buffer = model->response_buffer.substr(1);
             }
@@ -1889,6 +2012,18 @@ int Runtime::chat(int model_id, std::vector<std::string> inputs,
     model->stop_signal = false;
 
     model->backend->cleanup_state_tree();
+#if defined(RWKV_APPLE_CHAT_TRACE) && defined(ENABLE_APPLE_METAL_Q6)
+    if (const char *trace = std::getenv("RWKV_APPLE_TRACE_PATH")) {
+        const auto wall = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - chat_begin).count();
+        std::ofstream record(trace, std::ios::app);
+        record << typeid(*model->backend.get()).name() << " input=" << text_ids.size()
+               << " prefill=" << observed.count[1] << " pp_us=" << observed.micros[1]
+               << " decode=" << observed.count[0] << " dec_us=" << observed.micros[0]
+               << " reply=" << response_ids_raw.size() << " wall_us=" << wall
+               << " eos=" << eos_found << " max_length=" << max_length << "\n";
+    }
+#endif
     model->is_generating = false;
 
     return RWKV_SUCCESS;
@@ -3648,7 +3783,7 @@ int Runtime::gen_completion(int model_id, std::string prompt, int max_length, in
                 model->is_generating = false;
                 return ret;
             }
-            LOGI("registered state for text: \"%s\"", escape_special_chars(model->tokenizer->decode(node->ids)).c_str());
+            LOGD("registered state for text (%zu tokens)\n", node->ids.size());
         }
     }
     _prefill_progress_finish(model_id);
@@ -3775,7 +3910,7 @@ int Runtime::gen_completion_singletoken_topk(int model_id, std::string prompt, i
                 model->is_generating = false;
                 return ret;
             }
-            LOGI("registered state for text: \"%s\"", escape_special_chars(model->tokenizer->decode(node->ids)).c_str());
+            LOGD("registered state for text (%zu tokens)\n", node->ids.size());
 
             if (j >= total_to_prefill) {
                 break;
@@ -3800,7 +3935,7 @@ int Runtime::gen_completion_singletoken_topk(int model_id, std::string prompt, i
             model->is_generating = false;
             return ret;
         }
-        LOGI("registered state for text: \"%s\"", escape_special_chars(model->tokenizer->decode(node->ids)).c_str());
+        LOGD("registered state for text (%zu tokens)\n", node->ids.size());
     }
     _prefill_progress_finish(model_id);
 
@@ -3921,7 +4056,12 @@ double Runtime::get_avg_decode_speed(int model_id) {
     double speed = 0.0;
     {
         std::lock_guard<std::mutex> lock(model->speed_samples_mutex);
-        speed = _compute_trimmed_mean_speed_tokens_per_s(model->decode_samples_us, _speed_trim_ratio_total);
+        // A pair charges its GPU time to the first step. The next step may
+        // only adopt the verified row. Averaging reciprocals would report
+        // thousands of tok/s for that near-zero-cost lookup.
+        speed = model->paired_decode
+            ? _compute_weighted_average_speed_tokens_per_s(model->decode_samples_us)
+            : _compute_trimmed_mean_speed_tokens_per_s(model->decode_samples_us, _speed_trim_ratio_total);
     }
     if (speed > 0.0) {
         _decode_speed = speed;
@@ -4366,14 +4506,10 @@ std::string Runtime::get_response_buffer_content(int model_id, bool *eos_found) 
     auto &model = _models.at(model_id);
     std::lock_guard<std::mutex> lock(model->response_buffer_mutex);
     if (eos_found) *eos_found = model->response_buffer_eos_found;
-    const int total = (int)model->response_buffer_ids.size();
-    for (int i = model->response_buffer_decoded_tokens; i < total; i++) {
-        model->response_buffer += model->tokenizer->decode(model->response_buffer_ids[i]);
-    }
+    flush_response_ids(*model);
     if (model->response_buffer.size() > 0 && model->response_buffer[0] == ' ') {
         model->response_buffer = model->response_buffer.substr(1);
     }
-    model->response_buffer_decoded_tokens = total;
     return model->response_buffer;
 }
 

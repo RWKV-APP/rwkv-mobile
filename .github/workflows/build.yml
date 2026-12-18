@@ -221,25 +221,23 @@ jobs:
         mkdir build-arm64 && cd build-arm64
         export LIBRARY_PATH="$LIBRARY_PATH:${{ env.DEVELOPER_DIR }}/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/usr/lib"
         cmake .. -DENABLE_NCNN_BACKEND=ON -DENABLE_WEBRWKV_BACKEND=ON -DENABLE_LLAMACPP_BACKEND=ON -DENABLE_COREML_BACKEND=ON \
-          -DENABLE_MLX_BACKEND=ON -DENABLE_PALM_BACKEND=ON -DBUILD_STATIC_LIB=ON -DBUILD_EXAMPLES=OFF \
+          -DENABLE_MLX_BACKEND=ON -DENABLE_APPLE_METAL_Q6=ON -DENABLE_PALM_BACKEND=ON -DBUILD_STATIC_LIB=ON -DBUILD_EXAMPLES=OFF \
           -DENABLE_TTS=ON -DENABLE_VISION=ON -DENABLE_WHISPER=ON -DENABLE_SERVER=OFF \
           -GXcode -DCMAKE_TOOLCHAIN_FILE=../cmake/ios.toolchain.cmake -DPLATFORM=OS64 -DARCHS="arm64" \
           -DDEPLOYMENT_TARGET=$IOS_DEPLOYMENT_TARGET -DENABLE_BITCODE=$ENABLE_BITCODE -DENABLE_ARC=$ENABLE_ARC -DENABLE_VISIBILITY=$ENABLE_VISIBILITY -DRWKV_MOBILE_ENABLE_DEBUG_SYMBOLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-        cmake --build . --config Release -j 8 -- CODE_SIGNING_ALLOWED=NO
-        palm_archive="$(find palm-infra -name libmollm_lib.a -print -quit)"
-        test -n "$palm_archive"
-        mv librwkv_mobile.a librwkv_mobile-core.a
-        libtool -static -o librwkv_mobile.a librwkv_mobile-core.a "$palm_archive"
-        rm librwkv_mobile-core.a
+        cmake --build . --config Release --target rwkv_mobile_ios_package -j 8 -- CODE_SIGNING_ALLOWED=NO
+        ar -t ios-release.a > ios-members.txt
+        for object in c_api runtime metal_backend mlx_rwkv_backend coreml_rwkv_backend palm_backend ncnn_rwkv_backend mnn_rwkv_backend web_rwkv_backend llama_cpp_backend; do
+          grep -Fxq "$object.o" ios-members.txt
+        done
         mkdir -p ../release-build ../symbols/ios-static # ../debug-build
-        cp librwkv_mobile.a ../release-build/librwkv_mobile.a
+        cp ios-release.a ../release-build/librwkv_mobile.a
         cp _deps/ncnn-build/src/Release-iphoneos/libncnn.a ../release-build/libncnn.a
         cp ../src/backends/mlx/prebuilt/ios-arm64/libMLXModelFFI.a ../release-build/libMLXModelFFI.a
         cp ../src/backends/mlx/prebuilt/ios-arm64/default.metallib ../release-build/default.metallib
-        cp librwkv_mobile.a ../symbols/ios-static/librwkv_mobile.a
+        cp ios-symbols.a ../symbols/ios-static/librwkv_mobile.a
         cp _deps/ncnn-build/src/Release-iphoneos/libncnn.a ../symbols/ios-static/libncnn.a
         cp ../src/backends/mlx/prebuilt/ios-arm64/libMLXModelFFI.a ../symbols/ios-static/libMLXModelFFI.a
-        strip -S ../release-build/librwkv_mobile.a
         strip -S ../release-build/libncnn.a
         strip -S ../release-build/libMLXModelFFI.a
         cat > ../symbols/ios-static/README-ios-static-symbols.txt <<'EOF'
@@ -306,7 +304,7 @@ jobs:
         cd ..
         rm -rf build-arm64 # build-arm64-debug
         mkdir build-arm64 && cd build-arm64
-        cmake .. -DENABLE_NCNN_BACKEND=ON -DENABLE_WEBRWKV_BACKEND=ON -DENABLE_MNN_BACKEND=ON -DENABLE_LLAMACPP_BACKEND=ON -DENABLE_MLX_BACKEND=ON -DENABLE_PALM_BACKEND=ON \
+        cmake .. -DENABLE_NCNN_BACKEND=ON -DENABLE_WEBRWKV_BACKEND=ON -DENABLE_MNN_BACKEND=ON -DENABLE_LLAMACPP_BACKEND=ON -DENABLE_MLX_BACKEND=ON -DENABLE_APPLE_METAL_Q6=ON -DENABLE_PALM_BACKEND=ON \
           -DENABLE_TTS=ON -DENABLE_VISION=ON -DENABLE_WHISPER=ON -DENABLE_COREML_BACKEND=ON -DBUILD_EXAMPLES=OFF -DENABLE_SERVER=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
           -DRWKV_MOBILE_ENABLE_DEBUG_SYMBOLS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
           -DCMAKE_C_FLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=." -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=." \

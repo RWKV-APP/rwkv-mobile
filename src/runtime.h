@@ -55,6 +55,7 @@ struct ModelInstance {
     }
     std::string model_path;
     std::string backend_name;
+    bool paired_decode = false;
     std::string tokenizer_path;
     std::unique_ptr<execution_provider, std::function<void(execution_provider*)>> backend;
     std::unique_ptr<tokenizer_base, std::function<void(tokenizer_base*)>> tokenizer;

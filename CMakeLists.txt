@@ -26,6 +26,21 @@ option(ENABLE_MNN_BACKEND "Enable MNN backend" ON)
 option(ENABLE_MTK_NP7_BACKEND "Enable MediaTek NP7 backend" OFF)
 option(ENABLE_MTK_NP9_BACKEND "Enable MediaTek NP9 backend" OFF)
 option(ENABLE_COREML_BACKEND "Enable CoreML backend" OFF)
+option(ENABLE_APPLE_METAL_Q6 "Experimental single-stream Apple RWKV7 Q6 provider" OFF)
+option(RWKV_IOS_HYBRID "Use the iOS MLX/Metal provider with optional G1D draft" OFF)
+option(RWKV_IOS_HYBRID_TRACE "Write on-device diagnostics for local builds" OFF)
+set(RWKV_MAC_HYBRID_OBJECT "" CACHE FILEPATH "Optional Swift object for the arm64 macOS Q6 provider")
+if (RWKV_MAC_HYBRID_OBJECT AND (NOT APPLE OR IOS OR NOT ENABLE_APPLE_METAL_Q6
+    OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR NOT EXISTS "${RWKV_MAC_HYBRID_OBJECT}"))
+    message(FATAL_ERROR "The Mac hybrid provider requires a Swift object and macOS arm64 Metal Q6")
+endif()
+if (RWKV_IOS_HYBRID AND (NOT ENABLE_APPLE_METAL_Q6 OR NOT IOS OR NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
+    message(FATAL_ERROR "Hybrid requires iOS arm64 and ENABLE_APPLE_METAL_Q6")
+endif()
+if (APPLE AND ENABLE_APPLE_METAL_Q6)
+    # Enable before adding subprojects that compile Objective-C++ sources.
+    enable_language(OBJCXX)
+endif()
 option(ENABLE_MLX_BACKEND "Enable MLX backend" OFF)
 option(ENABLE_PALM_BACKEND "Enable Palm-Infra CPU backend" OFF)
 set(PALM_INFRA_DIR "" CACHE PATH
@@ -722,6 +737,29 @@ if (ENABLE_MLX_BACKEND)
     target_link_libraries(rwkv_mobile_internal PUBLIC ${MLX_LIB_PATH} ${FOUNDATION_LIBRARY} ${METAL_FRAMEWORK} ${Accelerate_LIBRARY})
 endif()
 
+if (ENABLE_APPLE_METAL_Q6)
+    if (NOT APPLE OR NOT ENABLE_MLX_BACKEND)
+        message(FATAL_ERROR "Apple Metal Q6 requires Apple and ENABLE_MLX_BACKEND")
+    endif()
+    set(metal_src src/backends/metal)
+    if (RWKV_IOS_HYBRID OR RWKV_MAC_HYBRID_OBJECT)
+        set(metal_src src/backends/metal/ios_hybrid)
+        target_compile_definitions(rwkv_mobile_internal PRIVATE RWKV_IOS_HYBRID)
+        set_source_files_properties("${metal_src}/metal_backend.mm" PROPERTIES COMPILE_DEFINITIONS RWKV_METAL_MLX_DRAFT)
+        if (RWKV_IOS_HYBRID_TRACE)
+            target_compile_definitions(rwkv_mobile_internal PRIVATE RWKV_IOS_HYBRID_TRACE)
+        endif()
+    endif()
+    set(shader "${CMAKE_CURRENT_SOURCE_DIR}/${metal_src}/rwkv7.metal")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shader}")
+    file(READ "${shader}" RWKV_METAL_SOURCE)
+    configure_file(src/backends/metal/metal_shader.inc.in metal_shader.inc @ONLY)
+    target_sources(rwkv_mobile_internal PRIVATE ${metal_src}/metal_backend.mm)
+    set_source_files_properties(${metal_src}/metal_backend.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc -std=c++17")
+    target_include_directories(rwkv_mobile_internal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(rwkv_mobile_internal PUBLIC ENABLE_APPLE_METAL_Q6)
+endif()
+
 if (ENABLE_PALM_BACKEND)
     target_compile_definitions(rwkv_mobile_internal PUBLIC ENABLE_PALM)
     target_include_directories(rwkv_mobile_internal PUBLIC
@@ -981,13 +1019,33 @@ if (BUILD_STATIC_LIB)
     endif()
 
     add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/librwkv_mobile.a
+        # Recombine an incremental build when its C API or engine changes.
+        DEPENDS rwkv_mobile_static rwkv_mobile_internal
         COMMAND libtool -static -o ${CMAKE_BINARY_DIR}/librwkv_mobile.a ${STATIC_LIBS_LIST}
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
         COMMENT "Combining static libraries for rwkv_mobile"
     )
     add_custom_target(rwkv_mobile ALL DEPENDS ${CMAKE_BINARY_DIR}/librwkv_mobile.a)
+
+    if (IOS AND ENABLE_WEBRWKV_BACKEND AND ENABLE_PALM_BACKEND)
+        # Newer Xcode strip removes the .llvm suffix on private Rust symbols.
+        # Keep the prebuilt WebRWKV archive intact when stripping our objects.
+        set(ios_native_libs ${STATIC_LIBS_LIST} $<TARGET_FILE:mollm_lib>)
+        list(REMOVE_ITEM ios_native_libs "${WEBRWKV_FFI_LIB}")
+        # Xcode must expand EFFECTIVE_PLATFORM_NAME inside the target paths.
+        add_custom_target(rwkv_mobile_ios_package
+            COMMAND libtool -static -o ios-core.a ${ios_native_libs}
+            COMMAND libtool -static -o ios-symbols.a ios-core.a "${WEBRWKV_FFI_LIB}"
+            COMMAND strip -S ios-core.a
+            COMMAND libtool -static -o ios-release.a ios-core.a "${WEBRWKV_FFI_LIB}"
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+        )
+    endif()
 else()
     add_library(rwkv_mobile SHARED src/c_api.cpp)
+    if (RWKV_MAC_HYBRID_OBJECT)
+        target_sources(rwkv_mobile PRIVATE "${RWKV_MAC_HYBRID_OBJECT}")
+    endif()
     target_include_directories(rwkv_mobile PRIVATE "${RWKV_MOBILE_GENERATED_INCLUDE_DIR}")
     rwkv_mobile_apply_c_api_feature_definitions(rwkv_mobile)
     if (CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
